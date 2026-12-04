@@ -18,7 +18,9 @@
 #         - Delete only the old console-built stack
 #         - Plan only (preview, creates nothing)
 #         - Show status / app URL
-#    5. After creating, waits for the app to come up and tests it end to end
+#    5. After creating, runs post-deployment tests: ALB target health, Auto Scaling,
+#       web page, API submit, the row really stored in RDS, Flask service, NAT,
+#       security-group isolation and RDS privacy - then prints a PASS/FAIL table
 #
 #  Safe to re-run: if your session drops, just run it again - Terraform and the
 #  cleanup steps continue from where they stopped.
@@ -175,26 +177,137 @@ tf_destroy() {
   [[ "$(tf_resource_count)" -eq 0 ]] && ok "Terraform stack deleted" || warn "Some resources remain - run Delete again"
 }
 
-# ----------------------------------------------------------------- end-to-end test
+# ----------------------------------------------------------------- post-deployment tests
+RESULTS=()
+record() {  # record <PASS|FAIL|WARN> <check> <detail>
+  RESULTS+=("$1|$2|$3")
+  case "$1" in PASS) ok "$2 - $3" ;; FAIL) echo "${c_red}✘${c_0}  $2 - $3" | tee -a "$LOG" ;; *) warn "$2 - $3" ;; esac
+}
+tf_out() { ( cd "$TF_DIR" && terraform output -raw "$1" 2>/dev/null ); }
+tf_out_list_item() { ( cd "$TF_DIR" && terraform output -json "$1" 2>/dev/null ) | python3 -c "import json,sys;print(json.load(sys.stdin)[$2])" 2>/dev/null; }
+
+# Run a script on a private instance over the EC2 Instance Connect Endpoint (no keys, no bastion):
+# a throw-away SSH key is pushed for 60s, a tunnel is opened, the script runs, everything is cleaned up.
+remote_run() {  # remote_run <instance-id> <script-on-stdin>
+  local iid=$1 eice key port tp out
+  eice=$(tf_out eice_id)
+  key=$(mktemp -u /tmp/tt_key.XXXX); ssh-keygen -q -t ed25519 -N '' -f "$key" || return 1
+  aws ec2-instance-connect send-ssh-public-key --instance-id "$iid" --instance-os-user ubuntu \
+      --ssh-public-key "file://$key.pub" >/dev/null || { rm -f "$key" "$key.pub"; return 1; }
+  port=$((20000 + RANDOM % 20000))
+  aws ec2-instance-connect open-tunnel --instance-id "$iid" --instance-connect-endpoint-id "$eice" \
+      --local-port "$port" >/tmp/tt_tunnel.log 2>&1 &
+  tp=$!
+  for _ in $(seq 1 20); do grep -q "Listening" /tmp/tt_tunnel.log 2>/dev/null && break; sleep 1; done
+  out=$(ssh -q -i "$key" -p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=20 ubuntu@127.0.0.1 'sudo bash -s' 2>&1)
+  kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null; rm -f "$key" "$key.pub"
+  echo "$out"
+}
+
 test_app() {
-  local url code
-  url=$(tf_app_url); [[ -n "$url" ]] || { warn "No app_url output"; return; }
-  info "Waiting for $url (servers install Nginx/Flask on first boot, ~5 min)"
-  for i in $(seq 1 60); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$url/" || true)
-    [[ "$code" == "200" ]] && break; printf '.'; sleep 10
-  done; echo
-  [[ "$code" == "200" ]] || { warn "Web page not up yet (HTTP $code). Check again in a few minutes: $url"; return; }
-  ok "Feedback Form is live (HTTP 200)"
-  info "Testing API path  Nginx -> internal ALB -> Flask -> RDS"
-  local res
-  for i in $(seq 1 30); do
+  RESULTS=()
+  local url; url=$(tf_app_url)
+  [[ -n "$url" ]] || { warn "No Terraform stack found - nothing to test"; return; }
+  hr; echo "${c_b}  Post-deployment tests for $url${c_0}"; hr
+
+  # 1. Load balancer target health
+  info "1. Load balancer target health"
+  local tg arn total healthy
+  for tg in web-tg app-tg; do
+    arn=$(aws elbv2 describe-target-groups --names "$tg" --query 'TargetGroups[0].TargetGroupArn' --output text 2>/dev/null)
+    for _ in $(seq 1 30); do
+      total=$(aws elbv2 describe-target-health --target-group-arn "$arn" --query 'length(TargetHealthDescriptions)' --output text 2>/dev/null)
+      healthy=$(aws elbv2 describe-target-health --target-group-arn "$arn" --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text 2>/dev/null)
+      [[ "$total" -gt 0 && "$healthy" == "$total" ]] && break; printf '.'; sleep 10
+    done
+    if [[ "${total:-0}" -gt 0 && "$healthy" == "$total" ]]; then record PASS "Targets $tg" "$healthy/$total healthy"
+    else record FAIL "Targets $tg" "${healthy:-0}/${total:-0} healthy"; fi
+  done
+
+  # 2. Auto Scaling group
+  info "2. Auto Scaling group"
+  local asg; asg=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names web-asg \
+    --query 'AutoScalingGroups[0].[MinSize,DesiredCapacity,MaxSize,length(Instances[?LifecycleState==`InService`])]' --output text 2>/dev/null)
+  read -r amin ades amax ains <<<"$asg"
+  if [[ -n "$asg" && "$ains" == "$ades" ]]; then record PASS "Auto Scaling web-asg" "$ains/$ades in service (min $amin, max $amax)"
+  else record FAIL "Auto Scaling web-asg" "${ains:-0}/${ades:-?} in service"; fi
+  local pol; pol=$(aws autoscaling describe-policies --auto-scaling-group-name web-asg --query 'ScalingPolicies[0].TargetTrackingConfiguration.TargetValue' --output text 2>/dev/null)
+  [[ "$pol" != "None" && -n "$pol" ]] && record PASS "Scaling policy" "target CPU ${pol}%" || record FAIL "Scaling policy" "not found"
+
+  # 3. Web page through the public ALB
+  info "3. Web page via public ALB"
+  local code=""
+  for _ in $(seq 1 40); do
+    code=$(curl -s -o /tmp/tt_page.html -w '%{http_code}' --max-time 5 "$url/" || true)
+    [[ "$code" == "200" ]] && grep -qi "feedback" /tmp/tt_page.html && break; printf '.'; sleep 10
+  done
+  [[ "$code" == "200" ]] && record PASS "Web page" "HTTP 200, Feedback Form served" || record FAIL "Web page" "HTTP ${code:-none}"
+
+  # 4. API through Nginx -> internal ALB -> Flask -> RDS, with a unique marker
+  info "4. Submit feedback through the API"
+  local marker res
+  marker="posttest$(date +%s)"
+  for _ in $(seq 1 30); do
     res=$(curl -s --max-time 8 -X POST "$url/api/submit" -H 'Content-Type: application/json' \
-      -d '{"name":"Terraform Test","email":"tf@test.local","feedback":"Deployed with deploy.sh"}' || true)
+      -d "{\"name\":\"Post Test\",\"email\":\"post@test.local\",\"feedback\":\"$marker\"}" || true)
     [[ "$res" == *"successfully"* ]] && break; printf '.'; sleep 10
-  done; echo
-  if [[ "$res" == *"successfully"* ]]; then ok "API test passed: $res"; else warn "API not ready yet (app servers may still be booting). Response: ${res:-none}"; fi
-  hr; echo "${c_grn}${c_b}  App URL: $url${c_0}"; hr
+  done
+  [[ "$res" == *"successfully"* ]] && record PASS "API submit" "$res" || record FAIL "API submit" "${res:-no response}"
+
+  # 5-7. Checks that run inside the private network (via EC2 Instance Connect Endpoint)
+  local app_id app2_ip web_id rds ialb
+  app_id=$(tf_out_list_item app_instance_ids 0)
+  rds=$(tf_out rds_endpoint); ialb=$(tf_out internal_alb_dns)
+  app2_ip=$(aws ec2 describe-instances --instance-ids "$(tf_out_list_item app_instance_ids 1)" --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text 2>/dev/null)
+  web_id=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names web-asg --query 'AutoScalingGroups[0].Instances[0].InstanceId' --output text 2>/dev/null)
+
+  info "5. Data stored in RDS (query from app server $app_id)"
+  local dbout
+  dbout=$(sed "s/__MARKER__/$marker/" <<'REMOTE' | remote_run "$app_id"
+set -a; . /etc/flask.env; export MYSQL_PWD="$DB_PASSWORD"
+echo "FOUND=$(mysql -h "$DB_HOST" -u "$DB_USER" "$DB_NAME" -N -e "SELECT COUNT(*) FROM feedback WHERE feedback='__MARKER__'")"
+mysql -h "$DB_HOST" -u "$DB_USER" "$DB_NAME" -t -e "SELECT COUNT(*) AS total_rows FROM feedback; SELECT id,name,email,feedback,created FROM feedback ORDER BY id DESC LIMIT 5;"
+echo "FLASK=$(systemctl is-active flask)"
+echo "NAT=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 https://pypi.org/simple/)"
+REMOTE
+)
+  if grep -q "FOUND=1" <<<"$dbout"; then
+    record PASS "Data in RDS" "submitted row '$marker' found in feedbackdb.feedback"
+    sed -n '/^+/,/^+/p;/^|/p' <<<"$dbout" | tee -a "$LOG"
+  else record FAIL "Data in RDS" "row not found (output: $(head -c 200 <<<"$dbout"))"; fi
+  grep -q "FLASK=active" <<<"$dbout" && record PASS "Flask service" "active on app server" || record FAIL "Flask service" "not active"
+  grep -qE "NAT=(200|301|302)" <<<"$dbout" && record PASS "NAT Gateway" "private app server reaches the internet" || record FAIL "NAT Gateway" "no outbound internet from app tier"
+
+  info "6. Security - from web server $web_id (should only reach the internal ALB)"
+  local secout
+  secout=$(sed -e "s/__RDS__/$rds/" -e "s/__APP__/$app2_ip/" -e "s/__IALB__/$ialb/" <<'REMOTE' | remote_run "$web_id"
+t() { timeout 5 bash -c "</dev/tcp/$1/$2" 2>/dev/null && echo "$3=OPEN" || echo "$3=BLOCKED"; }
+t __RDS__ 3306 RDS
+t __APP__ 5000 APP
+echo "IALB=$(curl -s --max-time 5 http://__IALB__/)"
+REMOTE
+)
+  grep -q "RDS=BLOCKED" <<<"$secout" && record PASS "Security web->RDS:3306" "blocked (only app-sg allowed)" || record FAIL "Security web->RDS:3306" "NOT blocked: $secout"
+  grep -q "APP=BLOCKED" <<<"$secout" && record PASS "Security web->Flask:5000" "blocked (only internal ALB allowed)" || record FAIL "Security web->Flask:5000" "NOT blocked"
+  grep -q "Flask is running" <<<"$secout" && record PASS "Web->internal ALB" "allowed, Flask answers" || record FAIL "Web->internal ALB" "no answer"
+
+  info "7. Database is private"
+  local pub; pub=$(aws rds describe-db-instances --db-instance-identifier three-tier-mysql --query 'DBInstances[0].PubliclyAccessible' --output text 2>/dev/null)
+  [[ "$pub" == "False" ]] && record PASS "RDS public access" "disabled" || record FAIL "RDS public access" "$pub"
+
+  # Summary
+  local p=0 f=0 r
+  hr; printf "${c_b}%-6s %-28s %s${c_0}\n" "RESULT" "CHECK" "DETAIL"
+  for r in "${RESULTS[@]}"; do
+    IFS='|' read -r s n d <<<"$r"
+    [[ "$s" == PASS ]] && { p=$((p+1)); col=$c_grn; } || { f=$((f+1)); col=$c_red; }
+    printf "%s%-6s%s %-28s %s\n" "$col" "$s" "$c_0" "$n" "${d:0:90}"
+  done | tee -a "$LOG"
+  for r in "${RESULTS[@]}"; do [[ "${r%%|*}" == PASS ]] && p=$((p+1)) || f=$((f+1)); done
+  hr
+  if [[ $f -eq 0 ]]; then echo "${c_grn}${c_b}  ALL $p CHECKS PASSED${c_0}"; else echo "${c_red}${c_b}  $f CHECK(S) FAILED${c_0} - $p passed (servers may still be booting; re-run option 5 in a few minutes)"; fi
+  echo "${c_b}  App URL: $url${c_0}"; hr
 }
 
 # ----------------------------------------------------------------- delete console-built stack
@@ -309,7 +422,7 @@ main() {
     echo "  2) Delete the Terraform stack       (terraform destroy)"
     echo "  3) Delete ONLY the old console-built stack"
     echo "  4) Plan only - preview, creates nothing"
-    echo "  5) Test the running app again"
+    echo "  5) Run post-deployment tests     (targets, ASG, web, API, data in RDS, NAT, security)"
     echo "  6) Exit"
     read -rp "${c_b}Choose 1-6: ${c_0}" choice
     case "$choice" in

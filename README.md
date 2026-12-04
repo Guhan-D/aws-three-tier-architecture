@@ -103,7 +103,7 @@ The script installs Terraform and git if they're missing, checks your AWS login,
 | 2 Delete Terraform stack | Runs `terraform destroy` after you type `yes` |
 | 3 Delete old console stack | Removes everything inside the console-built VPC in the right order: ASG, ALBs, EC2, EICE, RDS, NAT/EIP, IGW, subnets, route tables, SGs and the VPC |
 | 4 Plan only | Previews the changes and creates nothing |
-| 5 Test | Re-runs the live URL and API test |
+| 5 Post-deployment tests | Checks ALB target health, Auto Scaling, the web page and API submit. It **confirms the submitted row is stored in RDS** by querying from the private app server through the Instance Connect Endpoint. It also checks the Flask service and NAT internet access, tests security-group isolation (web → RDS and web → Flask blocked, web → internal ALB allowed) and confirms RDS is private. It prints a PASS/FAIL table, and it also runs automatically after Create. |
 
 The script is safe to re-run. If the CloudShell session drops, run `bash deploy.sh` again and pick the same option; it carries on from where it stopped. The full log is in `~/three-tier-deploy.log`.
 
