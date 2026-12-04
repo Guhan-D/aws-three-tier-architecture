@@ -274,7 +274,7 @@ REMOTE
 )
   if grep -q "FOUND=1" <<<"$dbout"; then
     record PASS "Data in RDS" "submitted row '$marker' found in feedbackdb.feedback"
-    sed -n '/^+/,/^+/p;/^|/p' <<<"$dbout" | tee -a "$LOG"
+    grep -E '^[+|]' <<<"$dbout" | tee -a "$LOG"
   else record FAIL "Data in RDS" "row not found (output: $(head -c 200 <<<"$dbout"))"; fi
   grep -q "FLASK=active" <<<"$dbout" && record PASS "Flask service" "active on app server" || record FAIL "Flask service" "not active"
   grep -qE "NAT=(200|301|302)" <<<"$dbout" && record PASS "NAT Gateway" "private app server reaches the internet" || record FAIL "NAT Gateway" "no outbound internet from app tier"
