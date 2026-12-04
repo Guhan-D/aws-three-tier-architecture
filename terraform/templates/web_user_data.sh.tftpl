@@ -1,0 +1,21 @@
+#!/bin/bash
+# Web tier bootstrap (launch template user data)
+# Nginx serves the feedback form and reverse-proxies /api/ to the internal ALB.
+set -euxo pipefail
+
+apt-get update -y
+DEBIAN_FRONTEND=noninteractive apt-get install -y nginx
+
+mkdir -p /usr/share/nginx/html
+
+cat > /usr/share/nginx/html/index.html <<'HTML_EOF'
+${index_html}
+HTML_EOF
+
+cat > /etc/nginx/nginx.conf <<'NGINX_EOF'
+${nginx_conf}
+NGINX_EOF
+
+nginx -t
+systemctl enable nginx
+systemctl restart nginx
