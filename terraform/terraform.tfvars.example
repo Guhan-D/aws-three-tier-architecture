@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars and edit. terraform.tfvars is git-ignored.
+aws_region   = "ap-south-1"
+project_name = "three-tier"
+
+instance_type     = "t2.micro"
+db_instance_class = "db.t3.micro"
+
+web_asg_min     = 1
+web_asg_desired = 2
+web_asg_max     = 4
+web_cpu_target  = 50
+
+# Prefer: export TF_VAR_db_password='...'  (keeps it out of files entirely)
+# db_password = "change-me"
