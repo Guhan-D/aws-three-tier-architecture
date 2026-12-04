@@ -73,6 +73,7 @@ The trailing slash in `proxy_pass http://<internal-alb>/;` strips the `/api` pre
 │   ├── outputs.tf          # App URL, ALB/RDS endpoints, IDs
 │   ├── terraform.tfvars.example
 │   └── templates/          # User-data bootstrap scripts (web + app)
+├── deploy.sh               # One-click: install Terraform, create / destroy / test
 └── docs/
     ├── architecture.png
     ├── Project-01-Report.pdf   # Full step-by-step report with 74 screenshots
@@ -84,6 +85,29 @@ The application files come from the course repo [Vennilavanguvi/Three-Tier-Archi
 ---
 
 ## Deploy with Terraform
+
+### One command (recommended): `deploy.sh`
+
+Open **AWS CloudShell** in `ap-south-1`. It's already logged in to your account. Then run:
+
+```bash
+curl -sO https://raw.githubusercontent.com/Guhan-D/aws-three-tier-architecture/main/deploy.sh
+bash deploy.sh
+```
+
+The script installs Terraform and git if they're missing, checks your AWS login, and pulls this repo. It then shows what already exists and gives you a menu:
+
+| Option | What it does |
+|---|---|
+| 1 Create | Builds the full stack with Terraform. If an old console-built `three-tier-vpc` exists, it offers to delete it first because the names clash. It asks for the RDS password, shows the plan, and waits for you to type `yes`. Afterwards it **tests the live URL and the `/api/submit` → RDS path** and prints the app URL. |
+| 2 Delete Terraform stack | Runs `terraform destroy` after you type `yes` |
+| 3 Delete old console stack | Removes everything inside the console-built VPC in the right order: ASG, ALBs, EC2, EICE, RDS, NAT/EIP, IGW, subnets, route tables, SGs and the VPC |
+| 4 Plan only | Previews the changes and creates nothing |
+| 5 Test | Re-runs the live URL and API test |
+
+The script is safe to re-run. If the CloudShell session drops, run `bash deploy.sh` again and pick the same option; it carries on from where it stopped. The full log is in `~/three-tier-deploy.log`.
+
+### Manual
 
 **Prerequisites:** Terraform 1.5 or later, and AWS credentials allowed to create VPC, EC2, ELB, Auto Scaling and RDS resources.
 
